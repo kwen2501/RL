@@ -236,6 +236,13 @@ def record_to_train_batch(
         _VIOLATION_COUNTS_KEY: violation_counts,
         **_reward_component_columns(completions),
     }
+    if any("is_looping" in (c.env_extras or {}) for c in completions):
+        train_data["is_looping"] = [
+            (c.env_extras or {}).get("is_looping") for c in completions
+        ]
+        train_data["reasons"] = [
+            (c.env_extras or {}).get("reasons", []) for c in completions
+        ]
     if ROUTED_EXPERTS_FIELD in flat:
         train_data[ROUTED_EXPERTS_FIELD] = flat[ROUTED_EXPERTS_FIELD]
     if include_message_violation_fields:
@@ -306,4 +313,8 @@ def pack_payload(
     if rollout_category is not None:
         for tag in tags:
             tag[ROLLOUT_CATEGORY_TAG] = rollout_category
+    for key in ("is_looping", "reasons"):
+        if key in train_batch:
+            for tag, value in zip(tags, train_batch[key], strict=True):
+                tag[key] = value
     return sample_ids, fields_td, tags
