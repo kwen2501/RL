@@ -2615,17 +2615,29 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "Validation checkpoint ranking and early stopping require validation to be enabled"
         )
     if validation_enabled:
-        # PPO, Megatron generation, and SGLang still need validation integration.
+        if isinstance(algo_cfg, PPOConfig):
+            if should_use_nemo_gym(master_config):
+                raise NotImplementedError(
+                    "SingleController PPO validation requires native environments"
+                )
+            for name in (
+                "val_start_at",
+                "val_num_generations_per_prompt",
+                "stop_at_validation_metric",
+                "stop_at_validation_threshold",
+            ):
+                if algo_cfg.model_extra and name in algo_cfg.model_extra:
+                    raise ValueError(f"ppo.{name} is only supported for GRPO")
+        # Megatron generation and SGLang still need validation integration.
         if (
-            not isinstance(algo_cfg, GRPOConfig)
-            or generation_cfg["backend"] != "vllm"
+            generation_cfg["backend"] != "vllm"
             # Colocated vLLM is unsupported by SC training setup.
             or generation_cfg["colocated"]["enabled"]
             # Dynamo lacks native sampling overrides. Gym validation is unverified.
             or generation_cfg.get("dynamo")
         ):
             raise NotImplementedError(
-                "SingleController validation requires GRPO with direct, "
+                "SingleController validation requires direct, "
                 "non-colocated vLLM generation"
             )
         if val_rank_metric is not None and not (
@@ -2637,7 +2649,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if (
             algo_cfg.val_batch_size is None
             or algo_cfg.val_batch_size < 1
-            or algo_cfg.val_num_generations_per_prompt < 1
+            or (
+                isinstance(algo_cfg, GRPOConfig)
+                and algo_cfg.val_num_generations_per_prompt < 1
+            )
         ):
             raise ValueError(
                 "Validation batch size and generations per prompt must be positive"
@@ -2652,7 +2667,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             validate_gym_val_sampling(generation_cfg)
         else:
             allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)
-        if algo_cfg.val_num_generations_per_prompt > 1:
+        if (
+            isinstance(algo_cfg, GRPOConfig)
+            and algo_cfg.val_num_generations_per_prompt > 1
+        ):
             allowed_metrics.add(VALIDATION_PASS_K_KEY)
         for metric in (val_rank_metric, stop_metric):
             if metric is not None and metric not in allowed_metrics:
