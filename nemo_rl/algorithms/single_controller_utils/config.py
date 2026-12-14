@@ -2615,10 +2615,14 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "Validation checkpoint ranking and early stopping require validation to be enabled"
         )
     if validation_enabled:
-        # PPO, Megatron generation, and SGLang still need validation integration.
+        # PPO and Megatron generation still need validation integration.
         if (
             not isinstance(algo_cfg, GRPOConfig)
-            or generation_cfg["backend"] != "vllm"
+            or generation_cfg["backend"] not in ("vllm", "sglang")
+            or (
+                generation_cfg["backend"] == "sglang"
+                and should_use_nemo_gym(master_config)
+            )
             # Colocated vLLM is unsupported by SC training setup.
             or generation_cfg["colocated"]["enabled"]
             # Dynamo lacks native sampling overrides. Gym validation is unverified.
@@ -2626,7 +2630,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         ):
             raise NotImplementedError(
                 "SingleController validation requires GRPO with direct, "
-                "non-colocated vLLM generation"
+                "non-colocated vLLM generation or non-colocated SGLang with native environments"
             )
         if val_rank_metric is not None and not (
             algo_cfg.val_period > 0 or algo_cfg.val_at_end
