@@ -2621,7 +2621,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             or generation_cfg["backend"] not in ("vllm", "sglang")
             or (
                 generation_cfg["backend"] == "sglang"
-                and should_use_nemo_gym(master_config)
+                and master_config.env.get("should_use_nemo_gym")
             )
             # Colocated vLLM is unsupported by SC training setup.
             or generation_cfg["colocated"]["enabled"]
