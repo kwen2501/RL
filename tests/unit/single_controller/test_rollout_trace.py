@@ -551,6 +551,86 @@ def test_a_failed_write_stops_tracing_without_failing_the_caller(
     trace.close()
 
 
+def test_train_data_prep_emits_handoff_claim_and_deferred_publication(
+    tmp_path: Path,
+) -> None:
+    from nemo_rl.algorithms.async_utils.replay_buffer import (
+        DataPlaneCheckpointBarrier,
+        TQReplayBuffer,
+    )
+    from tests.unit.single_controller.test_tq_replay_buffer import FakeDataPlaneClient
+
+    meta = KVBatchMeta(
+        partition_id="canonical",
+        task_name="train",
+        sample_ids=["group_g0"],
+        fields=["input_ids"],
+        sequence_lengths=[3],
+        tags=[{"weight_version": 3}],
+    )
+    result = FinalizedGroup(
+        meta=meta,
+        group_min_wv=3,
+        group_max_wv=4,
+        staging_keys=[],
+        call_versions=[("c1", 3, 10), ("c2", 4, 5)],
+    )
+    actor = SimpleNamespace(finalize=_RemoteFinalize(result=result))
+    ctrl = _finalizer_controller(actor)
+    buf = TQReplayBuffer(
+        dp_client=FakeDataPlaneClient(),
+        partition_id="canonical",
+        pad_value_dict={"input_ids": 0},
+        include_message_violation_fields=False,
+    )
+    barrier = DataPlaneCheckpointBarrier()
+    buf.set_data_plane_checkpoint_barrier(barrier)
+    buf.reserve(weight_version=3, group_id="group")
+    ctrl._data_plane_checkpoint_barrier = barrier
+    ctrl._buffer = buf
+    ctrl._buffer_capacity = asyncio.Semaphore(2)
+    ctrl._rollout_exhausted = asyncio.Event()
+    ctrl._privilege_store = None
+    ctrl._rollout_trace = RolloutTrace(tmp_path / ROLLOUT_TRACE_FILENAME)
+    ctrl._refit_cuts = RefitCuts()
+    ctrl._refit_cuts.record(3, 4, [["c1", 6]])
+
+    async def enrich_teacher(
+        group_meta: KVBatchMeta, _env_info: dict[str, Any] | None
+    ) -> KVBatchMeta:
+        return group_meta.with_fields(["teacher_reference_logprobs"])
+
+    async def produce(*, defer_exhaustion: bool) -> None:
+        assert defer_exhaustion
+        await ctrl._finalize_with_actor(
+            _request(), {}, target_step=None, replacements_used=0
+        )
+
+    ctrl._rollout_pump = produce
+    ctrl.register_train_data_prep_processor(enrich_teacher)
+
+    asyncio.run(ctrl._produce_ready_groups())
+    ctrl._rollout_trace.close()
+
+    events = [
+        event
+        for event in _events(tmp_path / ROLLOUT_TRACE_FILENAME)
+        if event["event"] != "trace_opened"
+    ]
+    assert [event["event"] for event in events] == [
+        "train_data_prep_configured",
+        "finalizer_handoff",
+        "train_data_prep_claimed",
+        "group_published",
+    ]
+    assert events[0]["processors"] == [enrich_teacher.__qualname__]
+    assert events[1]["group_id"] == "group"
+    assert events[2]["group_id"] == "group"
+    assert events[3]["group_id"] == "group"
+    assert "teacher_reference_logprobs" in events[3]["fields"]
+    assert events[3]["tokens_by_version"] == {"3": 6, "4": 4 + 5}
+
+
 def test_the_controller_class_with_its_disabled_trace_pickles() -> None:
     """Ray pickles the controller class, whose default trace is disabled."""
     import ray.cloudpickle

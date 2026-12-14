@@ -23,7 +23,7 @@ import threading as _threading
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Collection, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -406,6 +406,7 @@ class DataPlaneCheckpointBarrier:
         self._condition = asyncio.Condition()
         self._checkpoint_active = False
         self._train_data_prep_handoffs: set[str] = set()
+        self._train_data_prep_error: Optional[BaseException] = None
         self._active_mutations = 0
         self._section_holders: set[asyncio.Task[Any]] = set()
         self._mutation_version = 0
@@ -438,11 +439,26 @@ class DataPlaneCheckpointBarrier:
             raise RuntimeError(f"Duplicate train-data-prep handoff: {group_id!r}")
         self._train_data_prep_handoffs.add(group_id)
 
+    async def abort_train_data_prep(self, error: BaseException) -> None:
+        """Abort checkpoints waiting on train-data-prep handoffs after pump failure."""
+        async with self._condition:
+            if self._train_data_prep_error is None and (
+                not isinstance(error, asyncio.CancelledError)
+                or self._train_data_prep_handoffs
+            ):
+                self._train_data_prep_error = error
+            self._condition.notify_all()
+
     @asynccontextmanager
     async def mutation(
         self, kind: CheckpointMutationKind = "other", *, resume_group: str | None = None
     ) -> AsyncIterator[DataPlaneMutationCut]:
-        """Yield one task-local live cut after any active checkpoint exits."""
+        """Yield one task-local live cut after any active checkpoint exits.
+
+        When ``resume_group`` is given, the caller continues an already-registered
+        train-data-prep handoff: it bypasses ``_checkpoint_active`` and clears the
+        handoff when the body exits normally.
+        """
         if kind not in CHECKPOINT_MUTATION_KINDS:
             raise ValueError(
                 f"unknown checkpoint mutation kind {kind!r}; expected one of "
@@ -512,13 +528,27 @@ class DataPlaneCheckpointBarrier:
         """Yield a live capability after blocking and draining all mutations."""
         async with self._condition:
             task = self._current_task()
-            await self._condition.wait_for(lambda: not self._checkpoint_active)
+            await self._condition.wait_for(
+                lambda: not self._checkpoint_active
+                or self._train_data_prep_error is not None
+            )
+            if self._train_data_prep_error is not None:
+                raise RuntimeError(
+                    "train data prep aborted before checkpoint cut"
+                ) from self._train_data_prep_error
             self._checkpoint_active = True
             try:
                 await self._condition.wait_for(
-                    lambda: self._active_mutations == 0
-                    and not self._train_data_prep_handoffs
+                    lambda: self._train_data_prep_error is not None
+                    or (
+                        self._active_mutations == 0
+                        and not self._train_data_prep_handoffs
+                    )
                 )
+                if self._train_data_prep_error is not None:
+                    raise RuntimeError(
+                        "train data prep aborted before checkpoint cut"
+                    ) from self._train_data_prep_error
             except BaseException:
                 self._checkpoint_active = False
                 self._condition.notify_all()
@@ -1271,6 +1301,15 @@ class ReplayBuffer(ReplayBufferImpl):
 
 
 class GroupState(Enum):
+    """Lifecycle state of a prompt-group slot in :class:`TQReplayBuffer`.
+
+    Attributes:
+        RESERVED: Slot reserved for an in-flight rollout; no canonical rows yet.
+        READY_FOR_TRAIN_DATA_PREP: Canonical rows written; awaiting post-write
+            train-data-prep processors before becoming selectable.
+        READY_FOR_TRAIN: Fully prepared and selectable by the sampler.
+    """
+
     RESERVED = auto()
     READY_FOR_TRAIN_DATA_PREP = auto()
     READY_FOR_TRAIN = auto()
@@ -1278,6 +1317,17 @@ class GroupState(Enum):
 
 @dataclass
 class ReplaySlot:
+    """Mutable per-group state tracked alongside replay-buffer slot lists.
+
+    Attributes:
+        state: Current :class:`GroupState` of the slot.
+        meta: Canonical TransferQueue batch metadata once written.
+        train_data_prep_work_available: ``True`` while awaiting claim by the
+            train-data-prep pump.
+        extra_env_info: Optional environment metadata forwarded to
+            train-data-prep processors and cleared upon claim.
+    """
+
     state: GroupState = GroupState.RESERVED
     meta: KVBatchMeta | None = None
     train_data_prep_work_available: bool = False
@@ -1483,6 +1533,12 @@ class TQReplayBuffer:
     def claim_train_data_prep(
         self,
     ) -> tuple[str, KVBatchMeta, dict[str, Any] | None] | None:
+        """Claim the next slot awaiting post-write train data preparation.
+
+        Returns:
+            ``(group_id, meta, extra_env_info)`` for the oldest unclaimed slot
+            in ``READY_FOR_TRAIN_DATA_PREP``, or ``None`` if no work is ready.
+        """
         for group_id, slot in zip(self._group_ids, self.slots, strict=True):
             if (
                 slot.state is GroupState.READY_FOR_TRAIN_DATA_PREP
@@ -1496,6 +1552,14 @@ class TQReplayBuffer:
         return None
 
     async def complete_train_data_prep(self, group_id: str, meta: KVBatchMeta) -> None:
+        """Publish an enriched group and release its checkpoint-barrier handoff.
+
+        Args:
+            group_id: Stable group ID previously returned by
+                :meth:`claim_train_data_prep`.
+            meta: Enriched ``KVBatchMeta`` produced by the train-data-prep
+                processors.
+        """
         async with self.data_plane_checkpoint_barrier.mutation(
             "group_commits", resume_group=group_id
         ):
@@ -1632,10 +1696,16 @@ class TQReplayBuffer:
         """
         # Check the slot is still live BEFORE writing: a slot evicted while
         # its rollout was in flight must not orphan rows into the partition.
-        if group_id not in self._group_ids:
+        try:
+            idx = self._group_ids.index(group_id)
+        except ValueError:
             raise ValueError(
                 f"TQReplayBuffer.commit: group {group_id} has no live slot "
                 "(evicted or never reserved); nothing written"
+            ) from None
+        if self.slots[idx].state is not GroupState.RESERVED:
+            raise RuntimeError(
+                f"group_id={group_id!r} cannot be committed from state {self.slots[idx].state}"
             )
         if self._data_plane_checkpoint_barrier is None:
             raise RuntimeError(
@@ -1683,6 +1753,17 @@ class TQReplayBuffer:
             )
         trace_rollout_payload(keys=sample_ids, data=train_batch)
         async with self._data_plane_checkpoint_barrier.mutation("group_commits") as cut:
+            try:
+                pre_idx = self._group_ids.index(group_id)
+            except ValueError:
+                raise ValueError(
+                    f"TQReplayBuffer.commit: group {group_id} has no live slot "
+                    "(evicted or never reserved); nothing written"
+                ) from None
+            if self.slots[pre_idx].state is not GroupState.RESERVED:
+                raise RuntimeError(
+                    f"group_id={group_id!r} cannot be committed from state {self.slots[pre_idx].state}"
+                )
             try:
                 await call_data_plane(
                     self._dp_client,
@@ -1837,6 +1918,10 @@ class TQReplayBuffer:
                 f"TQReplayBuffer.commit_finalized: group {group_id} has no "
                 "live slot (evicted or never reserved)"
             ) from None
+        if self.slots[idx].state is not GroupState.RESERVED:
+            raise RuntimeError(
+                f"group_id={group_id!r} cannot be committed from state {self.slots[idx].state}"
+            )
         tagged_plans = [
             tag[ROUTE_PLAN_TAG] for tag in (meta.tags or []) if ROUTE_PLAN_TAG in tag
         ]

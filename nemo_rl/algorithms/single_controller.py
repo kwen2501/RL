@@ -61,6 +61,7 @@ from typing import (
     Awaitable,
     Callable,
     Optional,
+    Sequence,
     Union,
     cast,
 )
@@ -378,7 +379,12 @@ class SingleControllerActor:
     """CPU-only Ray actor that orchestrates the RL training loop.
 
     Owns three concurrent asyncio tasks:
-      - _rollout_pump:  dispatches prompts to GenerationWorkerActor
+      - _produce_ready_groups: runs _rollout_pump (dispatching prompts to
+                        GenerationWorkerActor) and, when post-write processors
+                        such as teacher scoring or privileged value prefix
+                        enrichment are registered, runs _train_data_prep_pump
+                        concurrently so slow processors do not hold rollout
+                        concurrency permits
       - _train_pump:    claims DataPlane meta, trains, clears consumed rows,
                         then runs _sync_weights (drain gate + weight
                         synchronization) inline after each optimizer step
@@ -423,6 +429,10 @@ class SingleControllerActor:
     # Privileged value prefix cache, declared on the class for the same
     # reason: an instance built without __init__ runs with a blind critic.
     _privilege_store: Optional[PrivilegePrefixStore] = None
+
+    _train_data_prep_processors: Sequence[
+        Callable[[KVBatchMeta, dict[str, Any] | None], Awaitable[KVBatchMeta]]
+    ] = ()
 
     # Declared on the class, like _tracer, so an instance built without __init__ can still time an admission.
     _admission_gate_wait_started: Optional[float] = None
@@ -1007,7 +1017,10 @@ class SingleControllerActor:
         ],
     ) -> None:
         """Register a processor in publication order during controller setup."""
-        self._train_data_prep_processors.append(processor)
+        self._train_data_prep_processors = [
+            *self._train_data_prep_processors,
+            processor,
+        ]
         self._buffer.train_data_prep_enabled = True
 
     async def _process_train_data_prep(
@@ -1030,15 +1043,19 @@ class SingleControllerActor:
         )
 
     async def _train_data_prep_pump(self, producer_done: asyncio.Event) -> None:
-        async with asyncio.TaskGroup() as work:
-            while True:
-                item = self._buffer.claim_train_data_prep()
-                if item is not None:
-                    work.create_task(self._process_train_data_prep(*item))
-                elif producer_done.is_set():
-                    return
-                else:
-                    await asyncio.sleep(0.005)
+        try:
+            async with asyncio.TaskGroup() as work:
+                while True:
+                    item = self._buffer.claim_train_data_prep()
+                    if item is not None:
+                        work.create_task(self._process_train_data_prep(*item))
+                    elif producer_done.is_set():
+                        return
+                    else:
+                        await asyncio.sleep(0.005)
+        except BaseException as exc:
+            await self._buffer.data_plane_checkpoint_barrier.abort_train_data_prep(exc)
+            raise
 
     async def _produce_ready_groups(self) -> None:
         self._rollout_trace.emit(
@@ -1050,6 +1067,15 @@ class SingleControllerActor:
             if self._rollout_trace.enabled
             else [],
         )
+        buffer = getattr(self, "_buffer", None)
+        if buffer is not None and (
+            bool(self._train_data_prep_processors)
+            != getattr(buffer, "train_data_prep_enabled", False)
+        ):
+            raise RuntimeError(
+                "Train-data-prep configuration mismatch between controller "
+                "processors and TQReplayBuffer.train_data_prep_enabled"
+            )
         if not self._train_data_prep_processors:
             await self._rollout_pump()
         else:
@@ -1826,7 +1852,7 @@ class SingleControllerActor:
     async def _finalized_env_info(
         self, request: "ReassemblyRequest"
     ) -> Optional[dict[str, Any]]:
-        """The ``extra_env_info`` the replay buffer's enricher sees for a finalized group.
+        """The ``extra_env_info`` passed to train-data-prep processors for a finalized group.
 
         Routing metadata comes from the finalized request. A privileged critic
         also needs the prompt's own env info, which the metadata-only request
@@ -2085,7 +2111,7 @@ class SingleControllerActor:
                     # group; keep only unfinished work in the lineage sidecar.
                     ledger.discard_group(cut, request.group_id)
                     if (
-                        self._buffer.train_data_prep_enabled
+                        bool(self._train_data_prep_processors)
                         and self._rollout_trace.enabled
                     ):
                         self._rollout_trace.emit(

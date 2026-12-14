@@ -535,44 +535,72 @@ class TestDataPlaneCheckpointBarrier:
 
 
 class TestTQReplayBufferReserveCommit:
-    def test_ready_version_is_stamped_after_post_write_enrichment(self) -> None:
+    def test_ready_version_is_stamped_after_train_data_prep(self) -> None:
         async def exercise() -> None:
             dp = FakeDataPlaneClient()
             buf = _make_buffer(dp)
             trainer_version = 1
             buf.set_trainer_version_provider(lambda: trainer_version)
-            entered = asyncio.Event()
-            release = asyncio.Event()
-
-            async def enrich(
-                meta: KVBatchMeta, extra_env_info: dict | None
-            ) -> KVBatchMeta:
-                del extra_env_info
-                assert dp.depth() == _N_GENS
-                assert all("ready_weight_version" not in tag for tag in meta.tags)
-                entered.set()
-                await release.wait()
-                return meta
-
-            buf.add_post_write_enricher(enrich)
+            buf.train_data_prep_enabled = True
             group_id = buf.reserve(weight_version=0)
-            commit = asyncio.create_task(
-                buf.commit(
-                    group_id,
-                    _make_record(),
-                    start_weight_version=0,
-                    end_weight_version=1,
-                )
+            meta = await buf.commit(
+                group_id,
+                _make_record(),
+                start_weight_version=0,
+                end_weight_version=1,
             )
-            await asyncio.wait_for(entered.wait(), timeout=1)
+            assert dp.depth() == _N_GENS
             assert buf.ready_list == [False]
+            assert all("ready_weight_version" not in tag for tag in meta.tags)
+            claimed = buf.claim_train_data_prep()
+            assert claimed is not None
+            claimed_gid, claimed_meta, _ = claimed
+            assert claimed_gid == group_id
             trainer_version = 3
-            release.set()
-            meta = await asyncio.wait_for(commit, timeout=1)
+            await buf.complete_train_data_prep(claimed_gid, claimed_meta)
             assert buf.ready_list == [True]
-            assert [tag["ready_weight_version"] for tag in meta.tags] == [3] * _N_GENS
+            assert buf.meta_list[0] is not None
+            assert [tag["ready_weight_version"] for tag in buf.meta_list[0].tags] == [
+                3
+            ] * _N_GENS
             assert buf.end_weight_list == [1]
             assert len(dp.put_calls) == 1
+
+        _run(exercise())
+
+    def test_queue_recycle_order_and_slot_release_with_train_data_prep(self) -> None:
+        async def exercise() -> None:
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+            buf.enable_queue_recycle(capacity=2)
+            buf.train_data_prep_enabled = True
+
+            gid_a = buf.reserve(weight_version=0, group_id="A")
+            gid_b = buf.reserve(weight_version=0, group_id="B")
+            await buf.commit(gid_a, _make_record(), 0, 0)
+            await buf.commit(gid_b, _make_record(), 0, 0)
+
+            claimed_a = buf.claim_train_data_prep()
+            claimed_b = buf.claim_train_data_prep()
+            assert claimed_a is not None and claimed_b is not None
+
+            # Finish B before A: queue order must follow publication, not commit.
+            await buf.complete_train_data_prep(claimed_b[0], claimed_b[1])
+            await buf.complete_train_data_prep(claimed_a[0], claimed_a[1])
+            assert [buf.group_ids[i] for i in buf.ready_queue_indices()] == ["B", "A"]
+
+            # Discarding a pending train-data-prep slot must release its queue slot permit.
+            await buf.remove([0, 1], remove_in_dp=True)
+            gid_c = buf.reserve(weight_version=0, group_id="C")
+            gid_d = buf.reserve(weight_version=0, group_id="D")
+            await buf.commit(gid_c, _make_record(), 0, 0)
+            await buf.commit(gid_d, _make_record(), 0, 0)
+            assert await buf.discard_pending_train_data_prep() == 2
+
+            # Both queue slots are free again, so a fresh commit succeeds without blocking.
+            gid_e = buf.reserve(weight_version=0, group_id="E")
+            await asyncio.wait_for(buf.commit(gid_e, _make_record(), 0, 0), timeout=1)
+            assert buf.group_ids == ("E",)
 
         _run(exercise())
 
@@ -710,6 +738,8 @@ class TestTQReplayBufferReserveCommit:
             assert wrote_a.is_set()
             if capacity == 2:
                 await published_b.wait()
+                while not (len(buf.ready_list) > 1 and buf.ready_list[1]):
+                    await asyncio.sleep(0)
                 assert buf.ready_list == [False, True]
             else:
                 assert buf.group_ids == ("A",)
@@ -765,6 +795,16 @@ class TestTQReplayBufferReserveCommit:
             async def produce(*, defer_exhaustion):
                 assert defer_exhaustion
                 await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="T")
+                t_rec = _make_record()
+                t_rec.extra_env_info = {"id": "T"}
+                await buf.commit("T", t_rec, 0, 0)
+                while not (buf.ready_list and buf.ready_list[0]):
+                    await asyncio.sleep(0)
+                await buf.claim_for_training([0])
+                ctrl._buffer_capacity.release()
+
+                await ctrl._buffer_capacity.acquire()
                 buf.reserve(weight_version=0, group_id="R")
                 r_rec = _make_record()
                 r_rec.extra_env_info = {"id": "R"}
@@ -790,7 +830,7 @@ class TestTQReplayBufferReserveCommit:
                 await asyncio.Future()
 
             async def score(meta, info):
-                if info["id"] == "R":
+                if info["id"] in ("T", "R"):
                     return meta.with_fields(["teacher_reference_logprobs"])
                 if info["id"] == "A":
                     a_claimed.set()
@@ -830,14 +870,187 @@ class TestTQReplayBufferReserveCommit:
 
             assert not ctrl._rollout_exhausted.is_set()
             assert buf.group_ids == ("R",)
+            assert buf.training_owned_group_ids() == {"T"}
             assert buf.ready_list == [True]
-            assert dp.depth() == _N_GENS
+            assert dp.depth() == 2 * _N_GENS
             assert ctrl._buffer_capacity._value == 2
             assert ctrl._train_data_prep_token_counts == {}
-            assert retained_snapshots == [{"R"}]
-            assert privilege_store.live == {"R"}
-            async with buf.data_plane_checkpoint_barrier.checkpoint():
-                assert buf.group_ids == ("R",)
+            assert retained_snapshots == [{"R", "T"}]
+            assert privilege_store.live == {"R", "T"}
+            assert not buf.data_plane_checkpoint_barrier._train_data_prep_handoffs
+            with pytest.raises(
+                RuntimeError, match="train data prep aborted before checkpoint cut"
+            ):
+                async with buf.data_plane_checkpoint_barrier.checkpoint():
+                    pytest.fail(
+                        "checkpoint must not succeed after discarded prep groups"
+                    )
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
+
+    def test_train_data_prep_failure_during_active_checkpoint_does_not_deadlock(
+        self,
+    ) -> None:
+        async def exercise() -> None:
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+            cls = SingleControllerActor.__ray_metadata__.modified_class
+            ctrl = cls.__new__(cls)
+            ctrl._buffer = buf
+            ctrl._buffer_capacity = asyncio.Semaphore(2)
+            ctrl._rollout_exhausted = asyncio.Event()
+            ctrl._train_data_prep_processors = []
+            ctrl._train_data_prep_token_counts = {}
+            ctrl._privilege_store = None
+
+            a_claimed = asyncio.Event()
+            b_inflight = asyncio.Event()
+            fail_a = asyncio.Event()
+            b_cleaned = asyncio.Event()
+
+            async def produce(*, defer_exhaustion: bool) -> None:
+                assert defer_exhaustion
+                await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="A")
+                await buf.commit("A", _make_record(), 0, 0)
+                await a_claimed.wait()
+
+                await ctrl._buffer_capacity.acquire()
+                buf.reserve(weight_version=0, group_id="B")
+                b_inflight.set()
+                try:
+                    await asyncio.Future()
+                except BaseException:
+                    await buf.remove_group("B")
+                    b_cleaned.set()
+                    raise
+
+            async def failing_processor(meta, _info):
+                a_claimed.set()
+                await fail_a.wait()
+                raise TimeoutError("teacher RPC timed out")
+
+            ctrl._rollout_pump = produce
+            ctrl.register_train_data_prep_processor(failing_processor)
+
+            produce_task = asyncio.create_task(ctrl._produce_ready_groups())
+            await b_inflight.wait()
+
+            checkpoint_task = asyncio.create_task(
+                buf.data_plane_checkpoint_barrier.checkpoint().__aenter__()
+            )
+            while not buf.data_plane_checkpoint_barrier._checkpoint_active:
+                await asyncio.sleep(0)
+
+            fail_a.set()
+            with pytest.raises(
+                RuntimeError, match="train data prep aborted before checkpoint cut"
+            ):
+                await asyncio.wait_for(checkpoint_task, timeout=2)
+            with pytest.raises(ExceptionGroup) as exc_info:
+                await asyncio.wait_for(produce_task, timeout=2)
+            assert (
+                exc_info.value.subgroup(
+                    lambda err: isinstance(err, PostWriteEnrichmentError)
+                )
+                is not None
+            )
+            assert b_cleaned.is_set()
+            assert buf.group_ids == ()
+            assert dp.depth() == 0
+            assert not buf.data_plane_checkpoint_barrier._checkpoint_active
+            assert not buf.data_plane_checkpoint_barrier._train_data_prep_handoffs
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
+
+    def test_duplicate_commit_preserves_live_rows_and_metadata(self) -> None:
+        async def exercise() -> None:
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+
+            buf.reserve(weight_version=0, group_id="A")
+            await buf.commit("A", _make_record(), 0, 1)
+            assert buf.ready_list == [True]
+            assert dp.depth() == _N_GENS
+
+            with pytest.raises(RuntimeError, match="cannot be committed from state"):
+                await buf.commit("A", _make_record(), 0, 2)
+            assert dp.depth() == _N_GENS
+            assert buf.ready_list == [True]
+            assert buf.end_weight_list == [1]
+
+            buf.reserve(weight_version=0, group_id="B")
+            meta = KVBatchMeta(
+                sample_ids=["B_0"],
+                partition_id="rollout_data",
+                task_name=None,
+            )
+            async with buf.data_plane_checkpoint_barrier.mutation() as cut:
+                await buf.commit_finalized(
+                    cut, "B", meta, 0, 1, staging_keys=["stage_1"]
+                )
+            with pytest.raises(RuntimeError, match="cannot be committed from state"):
+                async with buf.data_plane_checkpoint_barrier.mutation() as cut:
+                    await buf.commit_finalized(
+                        cut, "B", meta, 2, 3, staging_keys=["stage_2"]
+                    )
+            assert buf.start_weight_list[1] == 0
+            assert buf.end_weight_list[1] == 1
+            assert buf._staging_keys_list[1] == ["stage_1"]
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
+
+    def test_checkpoint_barrier_handoff_rules(self) -> None:
+        async def exercise() -> None:
+            barrier = DataPlaneCheckpointBarrier()
+            async with barrier.mutation("group_commits") as cut:
+                barrier.defer_train_data_prep(cut, "A")
+            assert barrier._train_data_prep_handoffs == {"A"}
+
+            checkpoint_entered = asyncio.Event()
+            checkpoint_release = asyncio.Event()
+
+            async def run_checkpoint() -> None:
+                async with barrier.checkpoint():
+                    checkpoint_entered.set()
+                    await checkpoint_release.wait()
+
+            checkpoint_task = asyncio.create_task(run_checkpoint())
+            while not barrier._checkpoint_active:
+                await asyncio.sleep(0)
+            assert not checkpoint_entered.is_set()
+
+            normal_entered = asyncio.Event()
+
+            async def run_normal_mutation() -> None:
+                async with barrier.mutation("group_commits"):
+                    normal_entered.set()
+
+            normal_task = asyncio.create_task(run_normal_mutation())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not normal_entered.is_set()
+
+            # Resuming an active handoff bypasses _checkpoint_active, and a
+            # failure inside the body leaves the handoff registered.
+            with pytest.raises(RuntimeError, match="prep failed"):
+                async with barrier.mutation("group_commits", resume_group="A"):
+                    raise RuntimeError("prep failed")
+            assert barrier._train_data_prep_handoffs == {"A"}
+            assert not checkpoint_entered.is_set()
+            assert not normal_entered.is_set()
+
+            # Completing normally clears the handoff and unblocks checkpoint().
+            async with barrier.mutation("group_commits", resume_group="A"):
+                pass
+            assert not barrier._train_data_prep_handoffs
+            await asyncio.wait_for(checkpoint_entered.wait(), timeout=2)
+            assert not normal_entered.is_set()
+
+            checkpoint_release.set()
+            await asyncio.wait_for(checkpoint_task, timeout=2)
+            await asyncio.wait_for(normal_task, timeout=2)
+            assert normal_entered.is_set()
 
         _run(asyncio.wait_for(exercise(), timeout=5))
 
