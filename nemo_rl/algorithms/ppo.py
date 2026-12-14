@@ -88,11 +88,11 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
-    report_looping_assessment_stats,
     should_use_nemo_gym,
     validate_looping_reward_safeguard,
 )
 from nemo_rl.experience.rollouts import (
+    finalize_looping_metrics,
     run_async_multi_turn_rollout,
     run_multi_turn_rollout,
     run_nemo_gym_rollout_sync,
@@ -401,7 +401,7 @@ def setup(
     env_configs = master_config.env
     _raise_if_single_controller_masking_options_set(env_configs)
     validate_looping_reward_safeguard(
-        env_configs, enabled=master_config.ppo.reward_shaping.zero_looping_rewards
+        env_configs, enabled=master_config.ppo.reward_shaping.looping_rewards.enabled
     )
     loss_config: ClippedPGLossConfig = master_config.loss_fn
     if loss_config.score_centering or sampler_replay_enabled(generation_config):
@@ -1638,6 +1638,7 @@ def ppo_train(
                         input_ids = nemo_gym_rollout_result.input_ids
                         repeated_batch = nemo_gym_rollout_result.final_batch
                         rollout_metrics = nemo_gym_rollout_result.rollout_metrics
+                        finalize_looping_metrics(rollout_metrics)
                         del nemo_gym_rollout_result
 
                     elif should_use_async_rollouts(master_config.policy["generation"]):
@@ -2260,7 +2261,6 @@ def ppo_train(
                 is_async_rl=master_config.ppo.async_ppo.enabled,
             )
 
-            report_looping_assessment_stats(task_to_env)
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
                 performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX

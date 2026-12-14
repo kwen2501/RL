@@ -162,11 +162,10 @@ def main() -> None:
             )
         if config.grpo.reward_scaling.enabled:
             raise NotImplementedError("reward_scaling is not supported with async GRPO")
-        if config.grpo.reward_shaping.length_shaping_enabled:
+        if config.grpo.reward_shaping.length_rewards.enabled:
             raise NotImplementedError(
                 "Length reward shaping is not supported with async GRPO. "
-                "For loop-only zeroing, set stop_properly_penalty_coef, "
-                "overlong_buffer_length, overlong_buffer_penalty, and max_response_length to null."
+                "Set grpo.reward_shaping.length_rewards.enabled=false."
             )
         if config.data["use_multiple_dataloader"]:
             raise NotImplementedError(
