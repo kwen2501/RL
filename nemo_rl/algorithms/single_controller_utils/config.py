@@ -2615,18 +2615,16 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "Validation checkpoint ranking and early stopping require validation to be enabled"
         )
     if validation_enabled:
-        # PPO, Megatron generation, and SGLang still need validation integration.
+        # PPO and SGLang still need validation integration.
         if (
             not isinstance(algo_cfg, GRPOConfig)
-            or generation_cfg["backend"] != "vllm"
-            # Colocated vLLM is unsupported by SC training setup.
-            or generation_cfg["colocated"]["enabled"]
+            or generation_cfg["backend"] not in ("vllm", "megatron")
             # Dynamo lacks native sampling overrides. Gym validation is unverified.
             or generation_cfg.get("dynamo")
         ):
             raise NotImplementedError(
                 "SingleController validation requires GRPO with direct, "
-                "non-colocated vLLM generation"
+                "non-colocated vLLM or Megatron generation"
             )
         if val_rank_metric is not None and not (
             algo_cfg.val_period > 0 or algo_cfg.val_at_end
@@ -2649,6 +2647,14 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             VALIDATION_NUM_SAMPLES_KEY,
         }
         if should_use_nemo_gym(master_config):
+            if (
+                generation_cfg["backend"] == "megatron"
+                and generation_cfg["val_top_k"] != generation_cfg["top_k"]
+            ):
+                # Gym sends temperature and top_p. MCore's HTTP server has one top_k default.
+                raise ValueError(
+                    "Megatron generation with NeMo Gym requires val_top_k to match top_k"
+                )
             validate_gym_val_sampling(generation_cfg)
         else:
             allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)

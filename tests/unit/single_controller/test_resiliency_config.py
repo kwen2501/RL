@@ -122,6 +122,31 @@ def queue_sampler(request: pytest.FixtureRequest) -> SamplerConfig:
     return request.param
 
 
+@pytest.mark.parametrize("colocated", [False, True])
+@pytest.mark.parametrize("gym", [False, True])
+def test_megatron_validation_sampling(colocated: bool, gym: bool) -> None:
+    cfg = _master_config()
+    cfg.grpo.val_period = 1
+    cfg.env["should_use_nemo_gym"] = gym
+    generation = cfg.policy["generation"]
+    generation.update(
+        backend="megatron",
+        colocated={"enabled": colocated},
+        mcore_generation_config={"expose_http_server": gym},
+        temperature=1.0,
+        val_temperature=0.5,
+        top_k=None,
+        val_top_k=None,
+    )
+    validate_single_controller_config(cfg)
+    generation["val_top_k"] = 5
+    if gym:
+        with pytest.raises(ValueError, match="val_top_k to match top_k"):
+            validate_single_controller_config(cfg)
+    else:
+        validate_single_controller_config(cfg)
+
+
 def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:
     cfg = _master_config(sampler=queue_sampler)
     cfg.grpo.max_num_epochs = None
