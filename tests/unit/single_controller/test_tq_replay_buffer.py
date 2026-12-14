@@ -32,7 +32,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_STORAGE,
     CheckpointMutationKind,
     DataPlaneCheckpointBarrier,
-    PostWriteEnrichmentError,
+    GroupState,
     TQReplayBuffer,
     replay_manifest_digest,
 )
@@ -42,7 +42,10 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     WindowedSampler,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
-from nemo_rl.algorithms.single_controller import SingleControllerActor
+from nemo_rl.algorithms.single_controller import (
+    PostWriteEnrichmentError,
+    SingleControllerActor,
+)
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
     AdvantageRequest,
@@ -758,7 +761,7 @@ class TestTQReplayBufferReserveCommit:
 
         _run(asyncio.wait_for(exercise(), timeout=5))
 
-    @pytest.mark.parametrize("mode", ["fail", "cancel"])
+    @pytest.mark.parametrize("mode", ["fail", "cancel", "producer_fail"])
     def test_train_data_prep_failure_or_cancel_cleans_pending_groups(self, mode):
         async def exercise():
             dp = FakeDataPlaneClient()
@@ -827,6 +830,8 @@ class TestTQReplayBufferReserveCommit:
                 await buf.commit("B", b_rec, 0, 0)
                 b_written.set()
                 release_a.set()
+                if mode == "producer_fail":
+                    raise RuntimeError("rollout pump failed")
                 await asyncio.Future()
 
             async def score(meta, info):
@@ -859,6 +864,16 @@ class TestTQReplayBufferReserveCommit:
                     exc_info.value.subgroup(
                         lambda err: isinstance(err, PostWriteEnrichmentError)
                         and "group_id='A'" in str(err)
+                    )
+                    is not None
+                )
+            elif mode == "producer_fail":
+                with pytest.raises(ExceptionGroup) as exc_info:
+                    await task
+                assert (
+                    exc_info.value.subgroup(
+                        lambda err: isinstance(err, RuntimeError)
+                        and "rollout pump failed" in str(err)
                     )
                     is not None
                 )
@@ -997,6 +1012,67 @@ class TestTQReplayBufferReserveCommit:
             assert buf.start_weight_list[1] == 0
             assert buf.end_weight_list[1] == 1
             assert buf._staging_keys_list[1] == ["stage_1"]
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
+
+    def test_buffer_and_barrier_guards_for_train_data_prep(self) -> None:
+        async def exercise() -> None:
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+            barrier = buf.data_plane_checkpoint_barrier
+            buf.train_data_prep_enabled = True
+
+            gid = buf.reserve(weight_version=1)
+            raw = await buf.commit(gid, _make_record(), 1, 1)
+            assert buf.slots[0].state is GroupState.READY_FOR_TRAIN_DATA_PREP
+            assert buf.train_data_prep_group_count == 1
+            assert (
+                await barrier.drain_telemetry()
+            ).pending_train_data_prep_handoffs == 1
+
+            with pytest.raises(
+                RuntimeError, match="Configure train_data_prep_enabled before"
+            ):
+                buf.train_data_prep_enabled = False
+            with pytest.raises(
+                RuntimeError, match="Cannot remove rows owned by train data prep"
+            ):
+                await buf.remove([0], remove_in_dp=True)
+            with pytest.raises(
+                RuntimeError, match="Cannot remove rows owned by train data prep"
+            ):
+                await buf.claim_for_training([0])
+            with pytest.raises(RuntimeError, match="cannot be published"):
+                await buf.complete_train_data_prep(gid, raw)
+            with pytest.raises(
+                ValueError, match="No outstanding train-data-prep handoff"
+            ):
+                async with barrier.mutation("group_commits", resume_group="unknown"):
+                    pass
+
+            assert buf.claim_train_data_prep() == (gid, raw, None)
+            assert buf.slots[0].state is GroupState.IN_TRAIN_DATA_PREP
+            assert buf.train_data_prep_group_count == 1
+            with pytest.raises(
+                RuntimeError, match="Cannot remove rows owned by train data prep"
+            ):
+                await buf.remove([0], remove_in_dp=True)
+
+            async def snapshot() -> None:
+                async with barrier.checkpoint():
+                    assert buf.group_ids == ()
+
+            save = asyncio.create_task(snapshot())
+            while not barrier._checkpoint_active:
+                await asyncio.sleep(0)
+            assert not save.done()
+            assert await buf.discard_pending_train_data_prep() == 1
+            await asyncio.wait_for(save, timeout=1)
+            assert dp.depth() == 0
+            assert buf.train_data_prep_group_count == 0
+            assert (
+                await barrier.drain_telemetry()
+            ).pending_train_data_prep_handoffs == 0
 
         _run(asyncio.wait_for(exercise(), timeout=5))
 
@@ -2862,8 +2938,14 @@ class TestTQReplayBufferTokenCaptureMode:
                 assert buf.abort(previous)
             enriched = meta.with_fields(["teacher_reference_logprobs"])
             await buf.complete_train_data_prep(target, enriched)
-            assert buf.meta_list[-1] is enriched
-            assert buf.ready_list[-1]
+            if evict_target:
+                assert buf.group_ids == (previous, target)
+                assert buf.meta_list == [None, enriched]
+                assert buf.ready_list == [False, True]
+            else:
+                assert buf.group_ids == (target,)
+                assert buf.meta_list == [enriched]
+                assert buf.ready_list == [True]
 
         _run(exercise())
 

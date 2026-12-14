@@ -76,7 +76,6 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     CheckpointMutationKind,
     DataPlaneCheckpointBarrier,
     DataPlaneMutationCut,
-    PostWriteEnrichmentError,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
@@ -374,6 +373,10 @@ def _selected_group_staleness_metrics(
     )
 
 
+class PostWriteEnrichmentError(RuntimeError):
+    """A rollout reached TQ but failed in required post-write processing."""
+
+
 @ray.remote(num_cpus=1, num_gpus=0)  # pragma: no cover
 class SingleControllerActor:
     """CPU-only Ray actor that orchestrates the RL training loop.
@@ -433,6 +436,7 @@ class SingleControllerActor:
     _train_data_prep_processors: Sequence[
         Callable[[KVBatchMeta, dict[str, Any] | None], Awaitable[KVBatchMeta]]
     ] = ()
+    _train_data_prep_started: bool = False
 
     # Declared on the class, like _tracer, so an instance built without __init__ can still time an admission.
     _admission_gate_wait_started: Optional[float] = None
@@ -1017,6 +1021,10 @@ class SingleControllerActor:
         ],
     ) -> None:
         """Register a processor in publication order during controller setup."""
+        if self._train_data_prep_started:
+            raise RuntimeError(
+                "register_train_data_prep_processor must be called before pumps start"
+            )
         self._train_data_prep_processors = [
             *self._train_data_prep_processors,
             processor,
@@ -1058,6 +1066,7 @@ class SingleControllerActor:
             raise
 
     async def _produce_ready_groups(self) -> None:
+        self._train_data_prep_started = True
         self._rollout_trace.emit(
             "train_data_prep_configured",
             processors=[
@@ -2373,7 +2382,9 @@ class SingleControllerActor:
           3. Wait for _rollout_permitted (paused during weight sync)
           4. Call rollout_manager.generate_and_push(prompt) — local async
              RolloutManager reserves a slot, runs the rollout, then commits the
-             group via TQReplayBuffer (→ dp_client.put_samples + mark ready).
+             group via TQReplayBuffer (→ dp_client.put_samples, marking ready
+             directly or handing off to _train_data_prep_pump when post-write
+             processors are registered).
              In token-capture mode (finalizer actors present) the rollout is run
              via generate_for_finalization instead and its metadata-only request
              is submitted to the finalizer actor pool.
@@ -2385,6 +2396,11 @@ class SingleControllerActor:
 
         Once every epoch is done, whatever is left in the spare pool is dispatched as
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
+
+        Args:
+            defer_exhaustion: When True, leave ``_rollout_exhausted`` unset on
+                return so ``_produce_ready_groups`` can drain
+                ``_train_data_prep_pump`` before signalling exhaustion.
         """
         print("rollout_pump: starting", flush=True)
         if isinstance(self._sampler, QueueRecycleSampler):
@@ -5452,6 +5468,9 @@ class SingleControllerActor:
                 "admission_gate_wait_seconds_total": admission_wait_seconds,
                 "checkpoint_barrier_active": float(barrier.checkpoint_active),
                 "checkpoint_active_mutations": float(barrier.active_mutations),
+                "checkpoint_pending_train_data_prep_handoffs": float(
+                    barrier.pending_train_data_prep_handoffs
+                ),
                 "checkpoint_waiting_mutations": float(barrier.waiting_mutations),
                 "checkpoint_max_simultaneous_waiters": float(
                     barrier.max_waiting_mutations
@@ -5460,6 +5479,9 @@ class SingleControllerActor:
                     sum(barrier.blocked_by_kind.values())
                 ),
                 "buffer_occupancy_groups": float(len(self._buffer)),
+                "buffer_train_data_prep_groups": float(
+                    getattr(self._buffer, "train_data_prep_group_count", 0)
+                ),
                 "buffer_ready_groups": float(sum(self._buffer.ready_list)),
             }
         )

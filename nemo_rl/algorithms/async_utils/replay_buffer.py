@@ -166,6 +166,7 @@ class DataPlaneCheckpointBarrierTelemetry:
     waiting_mutations: int
     max_waiting_mutations: int
     checkpoint_active: bool
+    pending_train_data_prep_handoffs: int = 0
 
 
 # These TypedDicts describe the versioned, plain-mapping checkpoint wire
@@ -517,6 +518,7 @@ class DataPlaneCheckpointBarrier:
                 waiting_mutations=self._waiting_mutations,
                 max_waiting_mutations=self._max_waiting_mutations,
                 checkpoint_active=self._checkpoint_active,
+                pending_train_data_prep_handoffs=len(self._train_data_prep_handoffs),
             )
             self._blocked_by_kind.clear()
             self._wait_durations_s.clear()
@@ -563,10 +565,6 @@ class DataPlaneCheckpointBarrier:
                 self._section_holders.discard(task)
                 self._checkpoint_active = False
                 self._condition.notify_all()
-
-
-class PostWriteEnrichmentError(RuntimeError):
-    """A rollout reached TQ but failed in required post-write processing."""
 
 
 # Classes with @ray.remote can't be inherited from, so we split the implementation out.
@@ -1305,14 +1303,22 @@ class GroupState(Enum):
 
     Attributes:
         RESERVED: Slot reserved for an in-flight rollout; no canonical rows yet.
-        READY_FOR_TRAIN_DATA_PREP: Canonical rows written; awaiting post-write
-            train-data-prep processors before becoming selectable.
+        READY_FOR_TRAIN_DATA_PREP: Canonical rows written; queued for claim by
+            the train-data-prep pump.
+        IN_TRAIN_DATA_PREP: Claimed by the train-data-prep pump and currently
+            running registered post-write processors.
         READY_FOR_TRAIN: Fully prepared and selectable by the sampler.
     """
 
     RESERVED = auto()
     READY_FOR_TRAIN_DATA_PREP = auto()
+    IN_TRAIN_DATA_PREP = auto()
     READY_FOR_TRAIN = auto()
+
+
+_TRAIN_DATA_PREP_STATES = frozenset(
+    {GroupState.READY_FOR_TRAIN_DATA_PREP, GroupState.IN_TRAIN_DATA_PREP}
+)
 
 
 @dataclass
@@ -1322,15 +1328,12 @@ class ReplaySlot:
     Attributes:
         state: Current :class:`GroupState` of the slot.
         meta: Canonical TransferQueue batch metadata once written.
-        train_data_prep_work_available: ``True`` while awaiting claim by the
-            train-data-prep pump.
         extra_env_info: Optional environment metadata forwarded to
             train-data-prep processors and cleared upon claim.
     """
 
     state: GroupState = GroupState.RESERVED
     meta: KVBatchMeta | None = None
-    train_data_prep_work_available: bool = False
     extra_env_info: dict[str, Any] | None = None
 
 
@@ -1365,7 +1368,7 @@ class TQReplayBuffer:
         self._staging_partition_id = staging_partition_id
         self._require_routed_experts = require_routed_experts
         self.slots: list[ReplaySlot] = []
-        self.train_data_prep_enabled = False
+        self._train_data_prep_enabled = False
         self.start_weight_list: list[int] = []
         self.end_weight_list: list[int] = []
         # Per-slot target training step (set when force_in_order=True, else None).
@@ -1495,19 +1498,41 @@ class TQReplayBuffer:
         """Readiness snapshot for replay inspection and custom samplers."""
         return [slot.state is GroupState.READY_FOR_TRAIN for slot in self.slots]
 
-    def _mark_ready(self, group_id: str, meta: KVBatchMeta) -> None:
-        slot = self.slots[self._group_ids.index(group_id)]
-        if (
-            slot.state is not GroupState.READY_FOR_TRAIN_DATA_PREP
-            or slot.train_data_prep_work_available
+    @property
+    def train_data_prep_enabled(self) -> bool:
+        """Whether committed groups wait for the controller train-data-prep pump."""
+        return self._train_data_prep_enabled
+
+    @train_data_prep_enabled.setter
+    def train_data_prep_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled != self._train_data_prep_enabled and (
+            any(slot.state is not GroupState.RESERVED for slot in self.slots)
+            or self._training_claims
         ):
-            raise RuntimeError(f"Group {group_id!r} cannot be published")
+            raise RuntimeError(
+                "Configure train_data_prep_enabled before committing or loading groups"
+            )
+        self._train_data_prep_enabled = enabled
+
+    @property
+    def train_data_prep_group_count(self) -> int:
+        """Number of buffered groups queued for or currently running train data prep."""
+        return sum(slot.state in _TRAIN_DATA_PREP_STATES for slot in self.slots)
+
+    def _publish_slot(self, slot: ReplaySlot, meta: KVBatchMeta) -> None:
         self._stamp_ready_version(meta)
         if self._queue_capacity is not None:
             meta.extra_info[QUEUE_READY_SEQUENCE] = self._queue_sequence
             self._queue_sequence += 1
         slot.meta = meta
         slot.state = GroupState.READY_FOR_TRAIN
+
+    def _mark_ready(self, group_id: str, meta: KVBatchMeta) -> None:
+        slot = self.slots[self._group_ids.index(group_id)]
+        if slot.state is not GroupState.IN_TRAIN_DATA_PREP:
+            raise RuntimeError(f"Group {group_id!r} cannot be published")
+        self._publish_slot(slot, meta)
 
     def _finish_write(
         self,
@@ -1522,13 +1547,11 @@ class TQReplayBuffer:
             raise RuntimeError(f"Group {group_id!r} already written")
         if self.train_data_prep_enabled:
             self.data_plane_checkpoint_barrier.defer_train_data_prep(cut, group_id)
-        slot.meta = meta
-        slot.state = GroupState.READY_FOR_TRAIN_DATA_PREP
-        if self.train_data_prep_enabled:
+            slot.meta = meta
+            slot.state = GroupState.READY_FOR_TRAIN_DATA_PREP
             slot.extra_env_info = extra_env_info
-            slot.train_data_prep_work_available = True
         else:
-            self._mark_ready(group_id, meta)
+            self._publish_slot(slot, meta)
 
     def claim_train_data_prep(
         self,
@@ -1540,13 +1563,10 @@ class TQReplayBuffer:
             in ``READY_FOR_TRAIN_DATA_PREP``, or ``None`` if no work is ready.
         """
         for group_id, slot in zip(self._group_ids, self.slots, strict=True):
-            if (
-                slot.state is GroupState.READY_FOR_TRAIN_DATA_PREP
-                and slot.train_data_prep_work_available
-            ):
+            if slot.state is GroupState.READY_FOR_TRAIN_DATA_PREP:
                 assert slot.meta is not None
                 item = group_id, slot.meta, slot.extra_env_info
-                slot.train_data_prep_work_available = False
+                slot.state = GroupState.IN_TRAIN_DATA_PREP
                 slot.extra_env_info = None
                 return item
         return None
@@ -1570,7 +1590,7 @@ class TQReplayBuffer:
         pending = [
             gid
             for gid, slot in zip(self._group_ids, self.slots, strict=True)
-            if slot.state is GroupState.READY_FOR_TRAIN_DATA_PREP
+            if slot.state in _TRAIN_DATA_PREP_STATES
         ]
         for gid in pending:
             async with self.data_plane_checkpoint_barrier.mutation(
@@ -1955,7 +1975,7 @@ class TQReplayBuffer:
         return meta
 
     def abort(self, group_id: str) -> bool:
-        """Drop an unready slot whose dispatch failed or was cancelled.
+        """Drop a reserved slot whose dispatch failed or was cancelled.
 
         Token-capture mode; called from the failed dispatch path.
         No DataPlane rows are cleared here. Callers with sealed receipts must
@@ -2182,8 +2202,7 @@ class TQReplayBuffer:
         if missing_group_ids:
             raise ValueError(f"unknown group_ids={missing_group_ids!r}")
         if not discard_train_data_prep and any(
-            self.slots[index_by_group_id[gid]].state
-            is GroupState.READY_FOR_TRAIN_DATA_PREP
+            self.slots[index_by_group_id[gid]].state in _TRAIN_DATA_PREP_STATES
             for gid in group_ids
         ):
             raise RuntimeError("Cannot remove rows owned by train data prep")
@@ -2325,7 +2344,7 @@ class TQReplayBuffer:
             if slot.state is not GroupState.READY_FOR_TRAIN:
                 continue
             meta = self.slots[i].meta
-            assert meta is not None  # commit sets meta before ready=True
+            assert meta is not None  # _publish_slot sets meta before READY_FOR_TRAIN
             append_group(
                 {
                     "meta": copy.deepcopy(meta),

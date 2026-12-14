@@ -27,11 +27,11 @@ import pytest
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneCheckpointBarrier,
-    PostWriteEnrichmentError,
     TQReplayBuffer,
 )
 from nemo_rl.algorithms.opd import TQTeacherLogprobCoordinator
 from nemo_rl.algorithms.single_controller import (
+    PostWriteEnrichmentError,
     RolloutRuntimeState,
     SingleControllerActor,
 )
@@ -567,6 +567,7 @@ def test_below_threshold_group_never_becomes_selectable() -> None:
     ]
     # Never committed: no enrichment, no pending metrics, and the step was
     # credited short because no spare was left.
+    assert ctrl._buffer.claim_train_data_prep() is None
     assert enricher_calls == []
     assert "group" not in ctrl._rollout_runtime.finalizer_metrics_by_group
     assert "group" not in ctrl._rollout_runtime.finalizer_rewards_by_group
@@ -968,6 +969,8 @@ def test_a_below_threshold_group_never_reaches_the_privilege_store() -> None:
 
     assert isinstance(outcome, BelowValidFractionGroup)
     ctrl._rollout_restorer.load_recovery_prompt.assert_not_awaited()
+    assert ctrl._buffer.group_ids == ()
+    assert ctrl._buffer.claim_train_data_prep() is None
     assert _cached_prefixes(ctrl) == 0
 
 

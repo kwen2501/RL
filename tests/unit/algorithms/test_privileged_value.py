@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import threading
 
 import pytest
 import torch
@@ -109,20 +110,31 @@ def test_enrich_stamps_rows_and_shares_one_prefix_per_prompt(monkeypatch):
     env_info = {"answer": "42"}
     render = store._render
     rendered = []
+    entered = threading.Event()
+    release = threading.Event()
 
     def count_render(key, info):
         rendered.append(key)
+        entered.set()
+        assert release.wait(timeout=2)
         return render(key, info)
 
     monkeypatch.setattr(store, "_render", count_render)
 
     async def enrich_both():
-        return await asyncio.gather(
-            store.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info),
-            store.enrich(_meta("gb", 1, [3], prompt_idx=3), env_info),
+        task_a = asyncio.create_task(
+            store.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info)
         )
+        await asyncio.to_thread(entered.wait, 2)
+        task_b = asyncio.create_task(
+            store.enrich(_meta("gb", 1, [3], prompt_idx=3), env_info)
+        )
+        await asyncio.sleep(0)
+        assert not task_b.done()
+        release.set()
+        return await asyncio.gather(task_a, task_b)
 
-    meta_a, meta_b = asyncio.run(enrich_both())
+    meta_a, meta_b = asyncio.run(asyncio.wait_for(enrich_both(), timeout=5))
     assert rendered == ["prompt3"]
 
     assert _cached(store) == 1
@@ -290,20 +302,31 @@ def test_store_survives_ray_cloudpickle_roundtrip(monkeypatch):
     env_info = {"answer": "42"}
     render = restored._render
     rendered = []
+    entered = threading.Event()
+    release = threading.Event()
 
     def count_render(key, info):
         rendered.append(key)
+        entered.set()
+        assert release.wait(timeout=2)
         return render(key, info)
 
     monkeypatch.setattr(restored, "_render", count_render)
 
     async def enrich_both():
-        return await asyncio.gather(
-            restored.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info),
-            restored.enrich(_meta("gb", 2, [5, 7], prompt_idx=3), env_info),
+        task_a = asyncio.create_task(
+            restored.enrich(_meta("ga", 2, [5, 7], prompt_idx=3), env_info)
         )
+        await asyncio.to_thread(entered.wait, 2)
+        task_b = asyncio.create_task(
+            restored.enrich(_meta("gb", 2, [5, 7], prompt_idx=3), env_info)
+        )
+        await asyncio.sleep(0)
+        assert not task_b.done()
+        release.set()
+        return await asyncio.gather(task_a, task_b)
 
-    meta_a, meta_b = asyncio.run(enrich_both())
+    meta_a, meta_b = asyncio.run(asyncio.wait_for(enrich_both(), timeout=5))
     assert rendered == ["prompt3"]
     assert torch.equal(
         restored.prefixes_for(meta_a)["prompt3"],
