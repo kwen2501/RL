@@ -2621,12 +2621,9 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             or generation_cfg["backend"] != "vllm"
             # Colocated vLLM is unsupported by SC training setup.
             or generation_cfg["colocated"]["enabled"]
-            # Dynamo lacks native sampling overrides. Gym validation is unverified.
-            or generation_cfg.get("dynamo")
         ):
             raise NotImplementedError(
-                "SingleController validation requires GRPO with direct, "
-                "non-colocated vLLM generation"
+                "SingleController validation requires GRPO with non-colocated vLLM generation"
             )
         if val_rank_metric is not None and not (
             algo_cfg.val_period > 0 or algo_cfg.val_at_end
